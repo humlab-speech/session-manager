@@ -184,6 +184,16 @@ class SprImportService {
     requestCheck(projectId, sessionId) {
         safePathComponent(projectId, "projectId");
         safePathComponent(sessionId, "sessionId");
+        // The takes are already on disk and will be imported once the quiet
+        // window passes, so the session should say so right away. Without this
+        // the dashboard stays silent through the whole queue window and the
+        // "queued for import" lock is only visible while an import executes.
+        this.markPending(projectId, sessionId).catch((err) =>
+            this.app.addLog(
+                "Could not mark SPR import pending: " + err.message,
+                "warning",
+            ),
+        );
         this.scheduleCheck(projectId, sessionId, Date.now() + QUIET_MS + 1000);
     }
 
@@ -277,9 +287,11 @@ class SprImportService {
         const state = session.sprImport;
         // Cheap early outs before touching the database.
         if (uploads.length === 0) {
+            await this.retractPendingStamp(projectId, session, false);
             return;
         }
         if (state && state.fingerprint === fingerprintUploads(uploads)) {
+            await this.retractPendingStamp(projectId, session, true);
             return;
         }
 
@@ -352,6 +364,65 @@ class SprImportService {
                 });
                 break;
         }
+    }
+
+    // Stamp the session "pending" for requestCheck, unless its stored state
+    // already accounts for the uploads on disk:
+    // - "imported" with the same fingerprint: nothing will be imported.
+    // - "failed" with the same failedFingerprint: the retry back-off in
+    //   decideSprImportAction keys on status "failed", so overwriting it would
+    //   skip the back-off (and the stop after the last retry) and hide the
+    //   failure in the UI.
+    // The condition is part of the update, so an import finishing between a
+    // read and the write cannot be overwritten.
+    async markPending(projectId, sessionId) {
+        const uploads = this.listUploads(projectId, sessionId);
+        if (uploads.length === 0) {
+            return;
+        }
+        const fingerprint = fingerprintUploads(uploads);
+        await this.projectsCollection.updateOne(
+            {
+                id: projectId,
+                sessions: {
+                    $elemMatch: {
+                        id: sessionId,
+                        $nor: [
+                            {
+                                "sprImport.status": "imported",
+                                "sprImport.fingerprint": fingerprint,
+                            },
+                            {
+                                "sprImport.status": "failed",
+                                "sprImport.failedFingerprint": fingerprint,
+                            },
+                        ],
+                    },
+                },
+            },
+            {
+                $set: {
+                    "sessions.$.sprImport.status": "pending",
+                    "sessions.$.sprImport.updatedAt": new Date(),
+                },
+            },
+        );
+    }
+
+    // requestCheck stamps "pending" optimistically, before it can know whether
+    // anything will actually be imported. When an early out proves there is
+    // nothing to do - a replayed hint for an already-imported session, or a
+    // stray hint for a session with no uploads - take the stamp back, or the
+    // session stays "busy" forever: the client locks the recording script on
+    // pending, and the state lives in the database across restarts.
+    async retractPendingStamp(projectId, session, fingerprintMatches) {
+        if (session.sprImport?.status !== "pending") {
+            return;
+        }
+        await this.setImportState(projectId, session.id, {
+            status: fingerprintMatches ? "imported" : null,
+            updatedAt: new Date(),
+        });
     }
 
     // Drain the queue one item at a time. Imports of one project share its
