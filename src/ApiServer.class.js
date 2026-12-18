@@ -21,6 +21,11 @@ const { nativeSync } = require("rimraf");
 const mime = require("mime-types");
 const { execFileSync } = require("child_process");
 const WhisperService = require("./WhisperService.class");
+
+// Auto-transcribe (WhisperX) is switched off for now. While false the `transcribe`
+// command is refused, so nothing new is queued; the webclient hides the feature too
+// (AUTO_TRANSCRIBE_ENABLED in its src/app/models/Features.ts). Flip both to re-enable.
+const TRANSCRIPTION_ENABLED = false;
 const SprImportService = require("./SprImportService.class");
 const {
     ORIGIN_UPLOAD,
@@ -1280,6 +1285,19 @@ class ApiServer {
         }
 
         if (msg.cmd == "transcribe") {
+            if (!TRANSCRIPTION_ENABLED) {
+                ws.send(
+                    JSON.stringify({
+                        type: "cmd-result",
+                        requestId: msg.requestId,
+                        progress: "end",
+                        cmd: msg.cmd,
+                        result: false,
+                        message: "Automatic transcription is disabled",
+                    }),
+                );
+                return;
+            }
             this.whisperService.addFileToTranscriptionQueue(ws, user, msg);
             return;
         }
